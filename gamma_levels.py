@@ -30,6 +30,20 @@ are never rewritten, so a chart can show each past day with its own levels:
   am   = the first run of the day (before London)
   pm   = the first run after the index traded past 09:30 New York
   last = the latest run of the day (updated until the day ends)
+Version 2 (block "v2" of each index, the old keys stay as they were):
+  For intraday trading, built on the nearest expiration (0DTE):
+  prof   = strikes within +-2% of spot, grouped by the strike step (NDX 25, SPX 5):
+           [strike, net GEX by open interest $bn, net GEX by today's volume $bn,
+            call OI, put OI, call volume, put volume, net charm $mn of delta per day]
+  cw / pw       = the strongest call / put GEX within +-2% (by open interest)
+  cw_v / pw_v   = the same by today's volume (where today's new positions are)
+  g0            = Gamma 0 of 0DTE options only
+  mp            = max pain of the 0DTE expiration
+  opex          = "quarterly" / "monthly" / null for the 0DTE expiration day
+  warn          = list of reasons when a value looks wrong (the app then marks it)
+History: "open" = the first run between 09:35 and 10:30 New York (expected move and
+levels at the open); the 0DTE profiles of the open and of the last run are kept in
+profiles.json for 60 days.
 Only the Python standard library is used.
 """
 import json
@@ -44,6 +58,10 @@ from zoneinfo import ZoneInfo
 URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/_{}.json"
 INDEXES = ["NDX", "SPX"]
 OUT = "levels.json"
+PROF_OUT = "profiles.json"
+PROF_DAYS = 60
+NEAR_BAND = 0.02                   # v2: intraday profile and walls within +-2% of spot
+STEP = {"NDX": 25, "SPX": 5}       # v2: profile grouped by this strike step
 NY = ZoneInfo("America/New_York")
 R, Q = 0.04, 0.008                 # rate and dividend yield for Black-Scholes
 YEAR_MS = 365 * 24 * 3600 * 1000
@@ -86,6 +104,30 @@ def bs_gamma(s, k, t, iv):
     return math.exp(-Q * t) * math.exp(-d1 * d1 / 2) / SQ2PI / (s * st)
 
 
+def bs_parts(s, k, t, iv):
+    st = iv * math.sqrt(t)
+    d1 = (math.log(s / k) + (R - Q + iv * iv / 2) * t) / st
+    return d1, d1 - st, st
+
+
+def norm_cdf(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def bs_charm(s, k, t, iv, call):
+    """Change of delta per day (Black-Scholes with dividend yield)."""
+    if not (iv > 0 and t > 0 and s > 0 and k > 0):
+        return 0.0
+    d1, d2, st = bs_parts(s, k, t, iv)
+    pdf = math.exp(-d1 * d1 / 2) / SQ2PI
+    eq = math.exp(-Q * t)
+    common = eq * pdf * (2 * (R - Q) * t - d2 * st) / (2 * t * st)
+    c = Q * eq * norm_cdf(d1) - common
+    if not call:
+        c -= Q * eq
+    return c / 365.0
+
+
 def parse_ts(ts):
     s = str(ts).strip().replace(" ", "T")
     dt = datetime.fromisoformat(s)
@@ -103,7 +145,7 @@ def parse_ny(ts):
     return dt.timestamp() * 1000
 
 
-def compute(raw):
+def compute(raw, index="NDX"):
     d = raw.get("data", raw)
     spot = float(d.get("current_price") or d.get("close") or 0)
     if spot <= 0:
@@ -125,7 +167,7 @@ def compute(raw):
             continue
         ex = expiry_ms(m.group(1))
         oi = float(x.get("open_interest") or 0)
-        if ex < now - 3600e3 or oi <= 0:
+        if ex < now - 3600e3 or (oi <= 0 and not float(x.get("volume") or 0)):
             continue
         opts.append({
             "ex": ex,
@@ -134,6 +176,7 @@ def compute(raw):
             "t": max((ex - now) / YEAR_MS, 1 / 8760),
             "bid": float(x.get("bid") or 0), "ask": float(x.get("ask") or 0),
             "theo": float(x.get("theo") or 0),
+            "vol": float(x.get("volume") or 0),
         })
     if not opts:
         raise RuntimeError("no options with open interest")
@@ -184,12 +227,96 @@ def compute(raw):
 
     asof_ny = datetime.fromtimestamp(now / 1000, NY)
     num = lambda v: None if v is None else (int(v) if float(v).is_integer() else round(v, 2))
-    return {
+    res = {
         "spot": round(spot, 2), "spot_ts": spot_ts, "asof": int(now), "date": asof_ny.strftime("%Y-%m-%d"),
         "cw": num(cw), "g0": None if g0 is None else round(g0), "pw": num(pw),
         "cw_g": num(cw_g), "pw_g": num(pw_g), "n": len(opts),
         "sets": intraday_sets(opts, spot, now),
         **expected_move(opts, spot, now),
+    }
+    try:
+        res["v2"] = v2_block(opts, spot, now, index, res)
+    except Exception as e:  # the old keys must survive whatever happens here
+        res["v2"] = {"warn": ["v2 failed: " + str(e)[:120]]}
+    return res
+
+
+def third_friday(y, m):
+    d = datetime(y, m, 15, tzinfo=NY).date()
+    return d.fromordinal(d.toordinal() + (4 - d.weekday()) % 7)
+
+
+def v2_block(opts, spot, now, index, res):
+    """Intraday 0DTE profile, near walls (by OI and by volume), 0DTE Gamma 0, max pain, OPEX, checks."""
+    alive = sorted({o["ex"] for o in opts if o["ex"] > now})
+    if not alive:
+        return {"warn": ["no live expiration"]}
+    ex = alive[0]
+    sub = [o for o in opts if o["ex"] == ex]
+    step = STEP.get(index, 5)
+    mult = 100 * spot * spot * 0.01
+    rows = {}
+    for o in sub:
+        if abs(o["k"] - spot) / spot > NEAR_BAND:
+            continue
+        g = o["g"] if o["g"] > 0 else bs_gamma(spot, o["k"], o["t"], o["iv"])
+        ch = bs_charm(spot, o["k"], o["t"], o["iv"], o["c"]) if o["iv"] > 0 else 0.0
+        sg = 1 if o["c"] else -1
+        b = round(o["k"] / step) * step
+        r = rows.setdefault(b, [b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])   # last two: call / put GEX (OI)
+        r[1] += sg * g * o["oi"] * mult
+        r[2] += sg * g * o["vol"] * mult
+        if o["c"]:
+            r[3] += o["oi"]; r[5] += o["vol"]; r[8] += g * o["oi"] * mult
+        else:
+            r[4] += o["oi"]; r[6] += o["vol"]; r[9] += g * o["oi"] * mult
+        r[7] += sg * ch * o["oi"] * 100 * spot
+    prof = [rows[k] for k in sorted(rows)]
+
+    def wall(idx, above):
+        cand = [(r[idx], r[0]) for r in prof if (r[0] >= spot if above else r[0] <= spot) and r[idx] > 0]
+        return max(cand)[1] if cand else None
+    # walls: by OI the call / put GEX of each strike; by volume the net GEX by volume (calls +, puts -)
+    cw, pw = wall(8, True), wall(9, False)
+    vol_c = [(r[2], r[0]) for r in prof if r[0] >= spot and r[2] > 0]
+    vol_p = [(-r[2], r[0]) for r in prof if r[0] <= spot and r[2] < 0]
+    cw_v = max(vol_c)[1] if vol_c else None
+    pw_v = max(vol_p)[1] if vol_p else None
+
+    # max pain of this expiration: the price where the options' total payout is the smallest
+    ks = sorted({o["k"] for o in sub if o["oi"] > 0})
+    mp, best = None, float("inf")
+    for K in ks:
+        if abs(K - spot) / spot > 0.05:
+            continue
+        pay = sum(o["oi"] * (max(0.0, K - o["k"]) if o["c"] else max(0.0, o["k"] - K)) for o in sub)
+        if pay < best:
+            best, mp = pay, K
+
+    d = ny_date(ex)
+    tf = third_friday(d.year, d.month)
+    opex = ("quarterly" if d.month in (3, 6, 9, 12) else "monthly") if d == tf else None
+
+    warn = []
+    g0 = (res.get("sets") or {}).get("0dte", {}).get("g0")
+    if g0 and abs(g0 - spot) / spot > 0.08:
+        warn.append("gamma 0 far from price")
+    em = res.get("em")
+    hrs = (ex - now) / 3600e3
+    if em and hrs > 5 and not (0.001 * spot <= em <= 0.05 * spot):
+        warn.append("expected move out of range")
+    if len(sub) < 100:
+        warn.append("few options in the 0DTE expiration")
+    if hrs < 6.5 and not any(o["vol"] for o in sub):
+        warn.append("no volume in the data")
+    num = lambda v: None if v is None else (int(v) if float(v).is_integer() else round(v, 2))
+    return {
+        "exp": d.isoformat(), "hrs": round(hrs, 2), "step": step,
+        "cw": num(cw), "pw": num(pw), "cw_v": num(cw_v), "pw_v": num(pw_v),
+        "g0": g0, "mp": num(mp), "opex": opex,
+        "prof": [[num(r[0]), round(r[1] / 1e9, 3), round(r[2] / 1e9, 3), int(r[3]), int(r[4]),
+                  int(r[5]), int(r[6]), round(r[7] / 1e6, 2)] for r in prof],
+        "warn": warn,
     }
 
 
@@ -293,6 +420,8 @@ def snapshot(r):
     snap = {k: r.get(k) for k in keep}
     snap["sets"] = {name: {k: v.get(k) for k in ("cw", "g0", "pw", "exp", "exp_last")}
                     for name, v in (r.get("sets") or {}).items()}
+    v2 = r.get("v2") or {}
+    snap["v2"] = {k: v2.get(k) for k in ("exp", "cw", "pw", "cw_v", "pw_v", "g0", "mp", "opex") if k in v2}
     return snap
 
 
@@ -308,8 +437,30 @@ def add_history(out, index, r):
         t = datetime.fromtimestamp(ts / 1000, NY)
         if t.strftime("%Y-%m-%d") == day and (t.hour, t.minute) >= (9, 30):
             h["pm"] = snap
+    # the open: the first run whose data time is 09:35-10:30 New York on that day (never a late wake-up)
+    if "open" not in h:
+        t = datetime.fromtimestamp(r["asof"] / 1000, NY)
+        if t.strftime("%Y-%m-%d") == day and (9, 35) <= (t.hour, t.minute) <= (10, 30):
+            h["open"] = snap
     h["last"] = snap
     for old in sorted(hist)[:-HISTORY_DAYS]:
+        del hist[old]
+
+
+def add_profiles(prof, index, r):
+    """0DTE profile of the open and of the latest run of each day, for 60 days (profiles.json)."""
+    v2 = r.get("v2") or {}
+    if not v2.get("prof"):
+        return
+    keep = {k: v2.get(k) for k in ("exp", "cw", "pw", "cw_v", "pw_v", "g0", "mp", "opex", "prof")}
+    keep["asof"] = r["asof"]; keep["spot"] = r["spot"]
+    hist = prof.setdefault(index, {})
+    h = hist.setdefault(r["date"], {})
+    t = datetime.fromtimestamp(r["asof"] / 1000, NY)
+    if "open" not in h and t.strftime("%Y-%m-%d") == r["date"] and (9, 35) <= (t.hour, t.minute) <= (10, 30):
+        h["open"] = keep
+    h["last"] = keep
+    for old in sorted(hist)[:-PROF_DAYS]:
         del hist[old]
 
 
@@ -319,11 +470,17 @@ def main():
             out = json.load(f)
     except Exception:
         out = {}
+    try:
+        with open(PROF_OUT, encoding="utf-8") as f:
+            prof = json.load(f)
+    except Exception:
+        prof = {}
     ok = 0
     for index in INDEXES:
         try:
-            out[index] = compute(fetch(index))
+            out[index] = compute(fetch(index), index)
             add_history(out, index, out[index])
+            add_profiles(prof, index, out[index])
             ok += 1
             print(index, out[index])
         except Exception as e:  # keep the previous levels of this index
@@ -333,6 +490,9 @@ def main():
     out["updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+        f.write("\n")
+    with open(PROF_OUT, "w", encoding="utf-8") as f:
+        json.dump(prof, f, ensure_ascii=False, separators=(",", ":"))
         f.write("\n")
 
 
