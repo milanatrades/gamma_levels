@@ -1,16 +1,18 @@
 name: Gamma levels
 
-# GitHub часто пропускает запуски по расписанию. Поэтому один запуск работает долго:
-# внутри него робот пересчитывает уровни каждые 10 минут, до ~5,5 часа подряд.
-# Расписание лишь «будит» его раз в час; пока предыдущий запуск ещё работает,
-# новый ждёт в очереди и стартует сразу после него — без дыр в уровнях.
+# Один запуск работает до ~5,5 часа и пересчитывает уровни каждые 10 минут.
+# GitHub часто пропускает запуски по расписанию, поэтому в конце смены робот
+# сам запускает следующую смену (это разрешено: workflow_dispatch через GITHUB_TOKEN
+# всегда создаёт новый запуск). Расписание остаётся запасным будильником.
 on:
   schedule:
-    - cron: "7 * * * 1-5"    # каждый час, пн–пт (время UTC)
-  workflow_dispatch: {}      # кнопка «Run workflow» для ручного запуска
+    - cron: "7 * * * 1-5"    # каждый час, пн–пт (UTC) — запасной вариант
+    - cron: "17 21 * * 0"    # воскресенье вечером: начать эстафету недели
+  workflow_dispatch: {}      # ручной запуск и эстафета от предыдущей смены
 
 permissions:
   contents: write
+  actions: write             # чтобы смена могла запустить следующую
 
 concurrency:
   group: gamma-levels
@@ -28,16 +30,18 @@ jobs:
           python-version: "3.12"
 
       - name: Compute and publish levels every 10 minutes
+        id: loop
         run: |
           git config user.name "gamma-levels-bot"
           git config user.email "gamma-levels-bot@users.noreply.github.com"
           start=$(date +%s)
+          relay=0
           while :; do
             h=$(date -u +%H); dow=$(date -u +%u)
-            # рабочее окно: пн–пт, 06:00–21:59 UTC (01:00–16:59 NY зимой)
+            # считаем: пн–пт, 06:00–21:59 UTC (01:00–16:59 NY зимой)
             if [ "$dow" -le 5 ] && [ "$h" -ge 6 ] && [ "$h" -le 21 ]; then
               if python gamma_levels.py; then
-                git add levels.json
+                git add levels.json profiles.json
                 if ! git diff --cached --quiet; then
                   git commit -q -m "levels $(date -u +%Y-%m-%dT%H:%MZ)"
                   git pull -q --rebase origin main || true
@@ -46,11 +50,21 @@ jobs:
               else
                 echo "robot failed this round, next round will retry"
               fi
-            else
-              echo "outside working hours"
+            # выходные: с пятницы 22:00 до воскресенья 21:00 UTC эстафета останавливается
+            elif [ "$dow" -eq 6 ] || { [ "$dow" -eq 5 ] && [ "$h" -ge 22 ]; } || { [ "$dow" -eq 7 ] && [ "$h" -lt 21 ]; }; then
+              echo "weekend: the relay stops until Sunday evening"
               break
+            else
+              echo "night: waiting for the window"   # смена дежурит ночью, чтобы утром не зависеть от расписания
             fi
-            # ~5,5 часа на один запуск, потом его сменит следующий из очереди
-            if [ $(( $(date +%s) - start )) -gt 19500 ]; then break; fi
+            # ~5,5 часа на смену, потом эстафету принимает следующая
+            if [ $(( $(date +%s) - start )) -gt 19500 ]; then relay=1; break; fi
             sleep 600
           done
+          echo "relay=$relay" >> "$GITHUB_OUTPUT"
+
+      - name: Start the next shift
+        if: steps.loop.outputs.relay == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run levels.yml --ref main || echo "could not start the next shift, the schedule will"
