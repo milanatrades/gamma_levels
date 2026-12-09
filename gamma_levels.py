@@ -41,6 +41,14 @@ Version 2 (block "v2" of each index, the old keys stay as they were):
   mp            = max pain of the 0DTE expiration
   opex          = "quarterly" / "monthly" / null for the 0DTE expiration day
   warn          = list of reasons when a value looks wrong (the app then marks it)
+Version 3 (added to "v2", nothing removed):
+  prof rows get two more numbers at the end: call GEX and put GEX by open interest ($bn, both positive)
+  prof_all = the same profile over all expirations (+-2%)
+  mag      = the expiration magnet: the strike with the largest positive net GEX (open interest)
+             within +-1% of spot
+  hi / lo / pc = the index high, low and previous close of the day (for the history checks)
+  history snapshots "m14" (first run 14:00-14:30 New York: the magnet to check at the close)
+  and "c1530" (first run 15:25-15:45: the price before the last 30 minutes)
 History: "open" = the first run between 09:35 and 10:30 New York (expected move and
 levels at the open); the 0DTE profiles of the open and of the last run are kept in
 profiles.json for 60 days.
@@ -145,6 +153,14 @@ def parse_ny(ts):
     return dt.timestamp() * 1000
 
 
+def fnum(v):
+    try:
+        x = float(v)
+        return round(x, 2) if x > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def compute(raw, index="NDX"):
     d = raw.get("data", raw)
     spot = float(d.get("current_price") or d.get("close") or 0)
@@ -231,6 +247,7 @@ def compute(raw, index="NDX"):
         "spot": round(spot, 2), "spot_ts": spot_ts, "asof": int(now), "date": asof_ny.strftime("%Y-%m-%d"),
         "cw": num(cw), "g0": None if g0 is None else round(g0), "pw": num(pw),
         "cw_g": num(cw_g), "pw_g": num(pw_g), "n": len(opts),
+        "hi": fnum(d.get("high")), "lo": fnum(d.get("low")), "pc": fnum(d.get("prev_day_close")),
         "sets": intraday_sets(opts, spot, now),
         **expected_move(opts, spot, now),
     }
@@ -255,23 +272,27 @@ def v2_block(opts, spot, now, index, res):
     sub = [o for o in opts if o["ex"] == ex]
     step = STEP.get(index, 5)
     mult = 100 * spot * spot * 0.01
-    rows = {}
-    for o in sub:
-        if abs(o["k"] - spot) / spot > NEAR_BAND:
-            continue
-        g = o["g"] if o["g"] > 0 else bs_gamma(spot, o["k"], o["t"], o["iv"])
-        ch = bs_charm(spot, o["k"], o["t"], o["iv"], o["c"]) if o["iv"] > 0 else 0.0
-        sg = 1 if o["c"] else -1
-        b = round(o["k"] / step) * step
-        r = rows.setdefault(b, [b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])   # last two: call / put GEX (OI)
-        r[1] += sg * g * o["oi"] * mult
-        r[2] += sg * g * o["vol"] * mult
-        if o["c"]:
-            r[3] += o["oi"]; r[5] += o["vol"]; r[8] += g * o["oi"] * mult
-        else:
-            r[4] += o["oi"]; r[6] += o["vol"]; r[9] += g * o["oi"] * mult
-        r[7] += sg * ch * o["oi"] * 100 * spot
-    prof = [rows[k] for k in sorted(rows)]
+
+    def build(options):
+        rows = {}
+        for o in options:
+            if abs(o["k"] - spot) / spot > NEAR_BAND:
+                continue
+            g = o["g"] if o["g"] > 0 else bs_gamma(spot, o["k"], o["t"], o["iv"])
+            ch = bs_charm(spot, o["k"], o["t"], o["iv"], o["c"]) if o["iv"] > 0 else 0.0
+            sg = 1 if o["c"] else -1
+            b = round(o["k"] / step) * step
+            r = rows.setdefault(b, [b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])   # last two: call / put GEX (OI)
+            r[1] += sg * g * o["oi"] * mult
+            r[2] += sg * g * o["vol"] * mult
+            if o["c"]:
+                r[3] += o["oi"]; r[5] += o["vol"]; r[8] += g * o["oi"] * mult
+            else:
+                r[4] += o["oi"]; r[6] += o["vol"]; r[9] += g * o["oi"] * mult
+            r[7] += sg * ch * o["oi"] * 100 * spot
+        return [rows[k] for k in sorted(rows)]
+    prof = build(sub)
+    prof_all = build(opts)
 
     def wall(idx, above):
         cand = [(r[idx], r[0]) for r in prof if (r[0] >= spot if above else r[0] <= spot) and r[idx] > 0]
@@ -282,6 +303,10 @@ def v2_block(opts, spot, now, index, res):
     vol_p = [(-r[2], r[0]) for r in prof if r[0] <= spot and r[2] < 0]
     cw_v = max(vol_c)[1] if vol_c else None
     pw_v = max(vol_p)[1] if vol_p else None
+
+    # the magnet: the strongest positive net GEX within +-1% of spot
+    mg = [(r[1], r[0]) for r in prof if abs(r[0] - spot) / spot <= 0.01 and r[1] > 0]
+    mag = max(mg)[1] if mg else None
 
     # max pain of this expiration: the price where the options' total payout is the smallest
     ks = sorted({o["k"] for o in sub if o["oi"] > 0})
@@ -314,10 +339,15 @@ def v2_block(opts, spot, now, index, res):
         "exp": d.isoformat(), "hrs": round(hrs, 2), "step": step,
         "cw": num(cw), "pw": num(pw), "cw_v": num(cw_v), "pw_v": num(pw_v),
         "g0": g0, "mp": num(mp), "opex": opex,
-        "prof": [[num(r[0]), round(r[1] / 1e9, 3), round(r[2] / 1e9, 3), int(r[3]), int(r[4]),
-                  int(r[5]), int(r[6]), round(r[7] / 1e6, 2)] for r in prof],
+        "mag": num(mag),
+        "prof": rows_out(prof, num), "prof_all": rows_out(prof_all, num),
         "warn": warn,
     }
+
+
+def rows_out(prof, num):
+    return [[num(r[0]), round(r[1] / 1e9, 3), round(r[2] / 1e9, 3), int(r[3]), int(r[4]),
+             int(r[5]), int(r[6]), round(r[7] / 1e6, 2), round(r[8] / 1e9, 3), round(r[9] / 1e9, 3)] for r in prof]
 
 
 def expected_move(opts, spot, now):
@@ -416,12 +446,12 @@ def intraday_sets(opts, spot, now):
 
 def snapshot(r):
     """The part of an index result worth keeping for a past day."""
-    keep = ("asof", "spot", "spot_ts", "cw", "g0", "pw", "cw_g", "pw_g", "em", "em_iv", "em_k")
+    keep = ("asof", "spot", "spot_ts", "cw", "g0", "pw", "cw_g", "pw_g", "em", "em_iv", "em_k", "hi", "lo", "pc")
     snap = {k: r.get(k) for k in keep}
     snap["sets"] = {name: {k: v.get(k) for k in ("cw", "g0", "pw", "exp", "exp_last")}
                     for name, v in (r.get("sets") or {}).items()}
     v2 = r.get("v2") or {}
-    snap["v2"] = {k: v2.get(k) for k in ("exp", "cw", "pw", "cw_v", "pw_v", "g0", "mp", "opex") if k in v2}
+    snap["v2"] = {k: v2.get(k) for k in ("exp", "cw", "pw", "cw_v", "pw_v", "g0", "mp", "opex", "mag") if k in v2}
     return snap
 
 
@@ -442,6 +472,12 @@ def add_history(out, index, r):
         t = datetime.fromtimestamp(r["asof"] / 1000, NY)
         if t.strftime("%Y-%m-%d") == day and (9, 35) <= (t.hour, t.minute) <= (10, 30):
             h["open"] = snap
+    t = datetime.fromtimestamp(r["asof"] / 1000, NY)
+    if t.strftime("%Y-%m-%d") == day:
+        if "m14" not in h and (14, 0) <= (t.hour, t.minute) <= (14, 30):
+            h["m14"] = snap
+        if "c1530" not in h and (15, 25) <= (t.hour, t.minute) <= (15, 45):
+            h["c1530"] = snap
     h["last"] = snap
     for old in sorted(hist)[:-HISTORY_DAYS]:
         del hist[old]
@@ -452,7 +488,7 @@ def add_profiles(prof, index, r):
     v2 = r.get("v2") or {}
     if not v2.get("prof"):
         return
-    keep = {k: v2.get(k) for k in ("exp", "cw", "pw", "cw_v", "pw_v", "g0", "mp", "opex", "prof")}
+    keep = {k: v2.get(k) for k in ("exp", "cw", "pw", "cw_v", "pw_v", "g0", "mp", "opex", "mag", "prof")}
     keep["asof"] = r["asof"]; keep["spot"] = r["spot"]
     hist = prof.setdefault(index, {})
     h = hist.setdefault(r["date"], {})
