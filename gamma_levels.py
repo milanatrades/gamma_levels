@@ -47,6 +47,7 @@ Version 3 (added to "v2", nothing removed):
   mag      = the expiration magnet: the strike with the largest positive net GEX (open interest)
              within +-1% of spot
   hi / lo / pc = the index high, low and previous close of the day (for the history checks)
+  age      = how many minutes old the Cboe file was when fetched (their CDN can lag for hours)
   history snapshots "m14" (first run 14:00-14:30 New York: the magnet to check at the close)
   and "c1530" (first run 15:25-15:45: the price before the last 30 minutes)
 History: "open" = the first run between 09:35 and 10:30 New York (expected move and
@@ -82,21 +83,40 @@ INTRA_BAND = 0.05                  # intraday walls: within +-5% of spot
 LADDER_BAND, LADDER_N = 0.03, 6    # intraday ladder: top strikes within +-3%
 
 
+def cboe_age_min(raw):
+    """Minutes since the timestamp Cboe put in the file (None when unreadable)."""
+    try:
+        ts = datetime.strptime(raw["timestamp"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - ts).total_seconds() / 60
+    except Exception:
+        return None
+
+
 def fetch(index):
-    req = urllib.request.Request(URL.format(index), headers={
+    """The Cboe file of an index. Their CDN sometimes keeps serving one old copy for hours,
+    so the plain address and a cache-busting one are both asked, and the fresher answer wins."""
+    headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
         "Accept": "application/json,text/plain,*/*",
         "Referer": "https://www.cboe.com/",
-    })
-    last = None
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return json.loads(r.read().decode("utf-8"))
-        except Exception as e:  # network hiccup: wait and retry
-            last = e
-            time.sleep(5 * (attempt + 1))
-    raise RuntimeError(f"CBOE {index}: {last}")
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    base = URL.format(index)
+    got, last = [], None
+    for url in (base, base + "?_=" + str(int(time.time()))):
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                    got.append(json.loads(r.read().decode("utf-8")))
+                break
+            except Exception as e:  # network hiccup: wait and retry
+                last = e
+                time.sleep(5 * (attempt + 1))
+    if not got:
+        raise RuntimeError(f"CBOE {index}: {last}")
+    got.sort(key=lambda raw: cboe_age_min(raw) if cboe_age_min(raw) is not None else 1e9)
+    return got[0]
 
 
 def expiry_ms(yymmdd):
@@ -248,6 +268,7 @@ def compute(raw, index="NDX"):
         "cw": num(cw), "g0": None if g0 is None else round(g0), "pw": num(pw),
         "cw_g": num(cw_g), "pw_g": num(pw_g), "n": len(opts),
         "hi": fnum(d.get("high")), "lo": fnum(d.get("low")), "pc": fnum(d.get("prev_day_close")),
+        "age": None if cboe_age_min(raw) is None else round(cboe_age_min(raw)),   # minutes the Cboe file was old when fetched
         "sets": intraday_sets(opts, spot, now),
         **expected_move(opts, spot, now),
     }
