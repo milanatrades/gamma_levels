@@ -80,6 +80,7 @@ WALL_BAND = 0.10                   # walls are searched within +-10% of spot
 GRID_LO, GRID_HI, GRID_N = 0.85, 1.15, 150
 HISTORY_DAYS = 400                 # how many days of snapshots to keep
 INTRA_BAND = 0.05                  # intraday walls: within +-5% of spot
+WALL_T = 6.5 / 8760                # walls: gamma as if a full session (6.5 h) is left
 LADDER_BAND, LADDER_N = 0.03, 6    # intraday ladder: top strikes within +-3%
 
 
@@ -121,7 +122,20 @@ def fetch(index):
 
 def expiry_ms(yymmdd):
     y, m, d = 2000 + int(yymmdd[:2]), int(yymmdd[2:4]), int(yymmdd[4:6])
-    return datetime(y, m, d, 21, 0, tzinfo=timezone.utc).timestamp() * 1000   # 16:00 New York
+    return datetime(y, m, d, 13 if short_day(datetime(y, m, d).date()) else 16, 0, tzinfo=NY).timestamp() * 1000
+
+
+def short_day(d):
+    """Days when US options stop trading at 13:00 New York: before Independence Day, after Thanksgiving, Christmas Eve."""
+    if d.weekday() > 4:
+        return False
+    if d.month == 7 and d.day == 3:
+        return d.weekday() < 4                      # on a Friday July 3 is the holiday itself
+    if d.month == 12 and d.day == 24:
+        return d.weekday() < 4
+    if d.month == 11 and d.weekday() == 4:          # the day after the fourth Thursday
+        return 23 <= d.day <= 29
+    return False
 
 
 def bs_gamma(s, k, t, iv):
@@ -203,7 +217,7 @@ def compute(raw, index="NDX"):
             continue
         ex = expiry_ms(m.group(1))
         oi = float(x.get("open_interest") or 0)
-        if ex < now - 3600e3 or (oi <= 0 and not float(x.get("volume") or 0)):
+        if ex <= now or (oi <= 0 and not float(x.get("volume") or 0)):
             continue
         opts.append({
             "ex": ex,
@@ -312,14 +326,21 @@ def v2_block(opts, spot, now, index, res):
                 r[4] += o["oi"]; r[6] += o["vol"]; r[9] += g * o["oi"] * mult
             r[7] += sg * ch * o["oi"] * 100 * spot
         return [rows[k] for k in sorted(rows)]
+    def near_wall(options, above):
+        """The strongest call / put GEX strike of the profile, above / below the price, with the gamma for walls."""
+        w = {}
+        for o in options:
+            if o["c"] != above or abs(o["k"] - spot) / spot > NEAR_BAND:
+                continue
+            b = round(o["k"] / step) * step
+            w[b] = w.get(b, 0.0) + wall_gamma(o, spot) * o["oi"] * mult
+        cand = [(v, b) for b, v in w.items() if (b >= spot if above else b <= spot) and v > 0]
+        return max(cand)[1] if cand else None
     prof = build(sub)
     prof_all = build(opts)
 
-    def wall(idx, above):
-        cand = [(r[idx], r[0]) for r in prof if (r[0] >= spot if above else r[0] <= spot) and r[idx] > 0]
-        return max(cand)[1] if cand else None
     # walls: by OI the call / put GEX of each strike; by volume the net GEX by volume (calls +, puts -)
-    cw, pw = wall(8, True), wall(9, False)
+    cw, pw = near_wall(sub, True), near_wall(sub, False)
     vol_c = [(r[2], r[0]) for r in prof if r[0] >= spot and r[2] > 0]
     vol_p = [(-r[2], r[0]) for r in prof if r[0] <= spot and r[2] < 0]
     cw_v = max(vol_c)[1] if vol_c else None
@@ -360,9 +381,6 @@ def v2_block(opts, spot, now, index, res):
     # v3.2: the same picture for longer horizons — this week, this month (to the monthly OPEX), all expirations
     def group(options, last):
         gp = build(options)
-        def gwall(idx, above):
-            cand = [(r[idx], r[0]) for r in gp if (r[0] >= spot if above else r[0] <= spot) and r[idx] > 0]
-            return max(cand)[1] if cand else None
         vc = [(r[2], r[0]) for r in gp if r[0] >= spot and r[2] > 0]
         vp = [(-r[2], r[0]) for r in gp if r[0] <= spot and r[2] < 0]
         gks = sorted({o["k"] for o in options if o["oi"] > 0})
@@ -374,7 +392,7 @@ def v2_block(opts, spot, now, index, res):
             if pay < gb:
                 gb, gmp = pay, K
         return {"exp_last": ny_date(last).isoformat() if last else None, "n": len(options),
-                "cw": num(gwall(8, True)), "pw": num(gwall(9, False)),
+                "cw": num(near_wall(options, True)), "pw": num(near_wall(options, False)),
                 "cw_v": num(max(vc)[1] if vc else None), "pw_v": num(max(vp)[1] if vp else None),
                 "mp": num(gmp), "prof": rows_out(gp, num)}
     grp = {}
@@ -439,6 +457,13 @@ def ny_date(ms):
     return datetime.fromtimestamp(ms / 1000, NY).date()
 
 
+def wall_gamma(o, spot):
+    """Gamma for choosing the walls: at least one full session to expiry, so the last hours do not pull both walls onto the price."""
+    if o["t"] >= WALL_T or not o["iv"] > 0:
+        return o["g"] if o["g"] > 0 else bs_gamma(spot, o["k"], o["t"], o["iv"])
+    return bs_gamma(spot, o["k"], WALL_T, o["iv"])
+
+
 def level_set(opts, spot):
     """Walls by GEX within INTRA_BAND, walls by OI, Gamma 0 and the ladder for a subset of options."""
     mult = 100 * spot * spot * 0.01
@@ -446,7 +471,8 @@ def level_set(opts, spot):
     for o in opts:
         g = o["g"] if o["g"] > 0 else bs_gamma(spot, o["k"], o["t"], o["iv"])
         v = g * o["oi"] * mult
-        e = by_k.setdefault(o["k"], {"c": 0.0, "p": 0.0, "co": 0.0, "po": 0.0})
+        e = by_k.setdefault(o["k"], {"c": 0.0, "p": 0.0, "co": 0.0, "po": 0.0, "wc": 0.0, "wp": 0.0})
+        e["wc" if o["c"] else "wp"] += wall_gamma(o, spot) * o["oi"] * mult
         if o["c"]:
             e["c"] += v; e["co"] += o["oi"]
         else:
@@ -476,7 +502,7 @@ def level_set(opts, spot):
                     key=lambda kv: -abs(kv[1]))[:LADDER_N]
     num = lambda v: None if v is None else (int(v) if float(v).is_integer() else round(v, 2))
     return {
-        "cw": num(best("c", True)), "pw": num(best("p", False, -1)),
+        "cw": num(best("wc", True)), "pw": num(best("wp", False)),
         "g0": None if g0 is None else round(g0),
         "cw_oi": num(best("co", True)), "pw_oi": num(best("po", False)),
         "ladder": [[num(k), round(v / 1e9, 3)] for k, v in sorted(ladder)],
